@@ -10,13 +10,12 @@
 #define BLINKING_TIME_OVER_TEMP_ALARM          500
 #define BLINKING_TIME_GAS_AND_OVER_TEMP_ALARM  100
 #define NUMBER_OF_AVG_SAMPLES                   100
-#define OVER_TEMP_LEVEL                         50
 #define TIME_INCREMENT_MS                       10
 #define DEBOUNCE_KEY_TIME_MS                    40
 #define KEYPAD_NUMBER_OF_ROWS                    4
 #define KEYPAD_NUMBER_OF_COLS                    4
-#define EVENT_MAX_STORAGE                      100
-#define EVENT_NAME_MAX_LENGTH                   14
+#define EVENT_MAX_STORAGE                        5
+#define EVENT_NAME_MAX_LENGTH                   20
 
 //=====[Declaration of public data types]======================================
 
@@ -27,14 +26,14 @@ typedef enum {
 } matrixKeypadState_t;
 
 typedef struct systemEvent {
-    time_t seconds;
     char typeOfEvent[EVENT_NAME_MAX_LENGTH];
+    float tempValue;
+    float gasValue;
 } systemEvent_t;
 
 //=====[Declaration and initialization of public global objects]===============
 
 DigitalIn alarmTestButton(BUTTON1);
-DigitalIn mq2(PE_12);
 
 DigitalOut alarmLed(LED1);
 DigitalOut incorrectCodeLed(LED3);
@@ -45,6 +44,8 @@ DigitalInOut sirenPin(PE_10);
 UnbufferedSerial uartUsb(USBTX, USBRX, 115200);
 
 AnalogIn lm35(A1);
+AnalogIn mq2(A2);
+AnalogIn PM(A0);
 
 DigitalOut keypadRowPins[KEYPAD_NUMBER_OF_ROWS] = {PB_3, PB_5, PC_7, PA_15};
 DigitalIn keypadColPins[KEYPAD_NUMBER_OF_COLS]  = {PB_12, PB_13, PB_15, PC_6};
@@ -57,21 +58,18 @@ bool overTempDetector = OFF;
 
 int numberOfIncorrectCodes = 0;
 int numberOfHashKeyReleasedEvents = 0;
-int keyBeingCompared    = 0;
 char codeSequence[NUMBER_OF_KEYS]   = { '1', '8', '0', '5' };
 char keyPressed[NUMBER_OF_KEYS] = { '0', '0', '0', '0' };
 int accumulatedTimeAlarm = 0;
 
-bool alarmLastState        = OFF;
-bool gasLastState          = OFF;
-bool tempLastState         = OFF;
-bool ICLastState           = OFF;
-bool SBLastState           = OFF;
+float currentTempThreshold = 25.0; // minimum 25C
+float currentGasThreshold = 0.0;   // minimum 0 ppm
+float lastTempThreshold = 0.0;
+float lastGasThreshold = 0.0;
 
 bool gasDetectorState          = OFF;
 bool overTempDetectorState     = OFF;
 
-float potentiometerReading = 0.0;
 float lm35ReadingsAverage  = 0.0;
 float lm35ReadingsSum      = 0.0;
 float lm35ReadingsArray[NUMBER_OF_AVG_SAMPLES];
@@ -98,15 +96,15 @@ void outputsInit();
 
 void alarmActivationUpdate();
 void alarmDeactivationUpdate();
+void thresholdUpdate();
 
 void uartTask();
 void availableCommands();
+void printEventLog();
 bool areEqual();
 
-void eventLogUpdate();
-void systemElementStateUpdate( bool lastState,
-                               bool currentState,
-                               const char* elementName );
+void logEvent(const char* eventName, float temp, float gas);
+
 
 float celsiusToFahrenheit( float tempInCelsiusDegrees );
 float analogReadingScaledWithTheLM35Formula( float analogReading );
@@ -123,10 +121,10 @@ int main()
     inputsInit();
     outputsInit();
     while (true) {
+        thresholdUpdate();
         alarmActivationUpdate();
         alarmDeactivationUpdate();
         uartTask();
-        eventLogUpdate();
         delay(TIME_INCREMENT_MS);
     }
 }
@@ -149,6 +147,24 @@ void outputsInit()
     systemBlockedLed = OFF;
 }
 
+void thresholdUpdate()
+{
+    float PMReading = PM.read();
+
+    currentTempThreshold = 25.0 + (PMReading * (37.0 - 25.0));
+
+    currentGasThreshold = PMReading * 800.0;
+
+    if (fabs(currentTempThreshold - lastTempThreshold) > 0.5 || fabs(currentGasThreshold - lastGasThreshold) > 10.0) {
+        char str[100];
+        sprintf(str, "Thresholds Updated: Temp: %.1f C, Gas: %.0f ppm\r\n", currentTempThreshold, currentGasThreshold);
+        uartUsb.write(str, strlen(str));
+        lastTempThreshold = currentTempThreshold;
+        lastGasThreshold = currentGasThreshold;
+        delay(1000); // constant output of the PM
+    }    
+}
+
 void alarmActivationUpdate()
 {
     static int lm35SampleIndex = 0;
@@ -165,27 +181,47 @@ void alarmActivationUpdate()
         lm35ReadingsSum = lm35ReadingsSum + lm35ReadingsArray[i];
     }
     lm35ReadingsAverage = lm35ReadingsSum / NUMBER_OF_AVG_SAMPLES;
-       lm35TempC = analogReadingScaledWithTheLM35Formula ( lm35ReadingsAverage );    
+       lm35TempC = analogReadingScaledWithTheLM35Formula ( lm35ReadingsAverage ) / 2;    
     
-    if ( lm35TempC > OVER_TEMP_LEVEL ) {
+    float currentGasPpm = mq2.read()*1000.0;
+
+    if ( lm35TempC > currentTempThreshold ) {
         overTempDetector = ON;
     } else {
         overTempDetector = OFF;
     }
 
-    if( !mq2) {
+    if( currentGasPpm > currentGasThreshold ) {
         gasDetectorState = ON;
-        alarmState = ON;
     }
     if( overTempDetector ) {
         overTempDetectorState = ON;
-        alarmState = ON;
     }
     if( alarmTestButton ) {             
         overTempDetectorState = ON;
         gasDetectorState = ON;
-        alarmState = ON;
     }
+
+        // alarm was triggering straight away again after correct code 
+    static bool sensorsWereSafe = true; 
+
+    bool currentDanger = (lm35TempC > currentTempThreshold) || (currentGasPpm > currentGasThreshold);
+
+    if (currentDanger) {
+        // only trigger if the sensors were in safe state
+        if (sensorsWereSafe) {
+            if (alarmState == OFF) { 
+                uartUsb.write("Enter 4-Digit Code to Deactivate\r\n", 34);
+                logEvent("ALARM_TRIGGERED", lm35TempC, currentGasPpm);
+            }
+            alarmState = ON;
+            sensorsWereSafe = false; 
+        }
+    } else {
+        // Sensors below thresholds alarm ON again
+        sensorsWereSafe = true; 
+    }
+
     if( alarmState ) { 
         accumulatedTimeAlarm = accumulatedTimeAlarm + TIME_INCREMENT_MS;
         sirenPin.output();                                     
@@ -228,6 +264,9 @@ void alarmDeactivationUpdate()
             }
         }
         if( keyReleased == '#' ) {
+
+            printEventLog();
+
             if( incorrectCodeLed ) {
                 numberOfHashKeyReleasedEvents++;
                 if( numberOfHashKeyReleasedEvents >= 2 ) {
@@ -240,11 +279,15 @@ void alarmDeactivationUpdate()
                     if ( areEqual() ) {
                         alarmState = OFF;
                         numberOfIncorrectCodes = 0;
-                        matrixKeypadCodeIndex = 0;
+                        uartUsb.write("Alarm Deactivated\r\n", 19);
                     } else {
                         incorrectCodeLed = ON;
                         numberOfIncorrectCodes++;
+                        uartUsb.write("Incorrect Code\r\n", 16);
                     }
+                    //clear after any attempt
+                    matrixKeypadCodeIndex = 0;
+                    for(int i=0; i<NUMBER_OF_KEYS; i++) keyPressed[i] = '0';
                 }
             }
         }
@@ -284,48 +327,6 @@ void uartTask()
                 uartUsb.write( "Temperature is below the maximum level\r\n", 40);
             }
             break;
-            
-        case '4':
-            uartUsb.write( "Please enter the four digits numeric code ", 42 );
-            uartUsb.write( "to deactivate the alarm: ", 25 );
-
-            incorrectCode = false;
-
-            for ( keyBeingCompared = 0;
-                  keyBeingCompared < NUMBER_OF_KEYS;
-                  keyBeingCompared++) {
-                uartUsb.read( &receivedChar, 1 );
-                uartUsb.write( "*", 1 );
-                if ( codeSequence[keyBeingCompared] != receivedChar ) {
-                    incorrectCode = true;
-                }
-            }
-
-            if ( incorrectCode == false ) {
-                uartUsb.write( "\r\nThe code is correct\r\n\r\n", 25 );
-                alarmState = OFF;
-                incorrectCodeLed = OFF;
-                numberOfIncorrectCodes = 0;
-            } else {
-                uartUsb.write( "\r\nThe code is incorrect\r\n\r\n", 27 );
-                incorrectCodeLed = ON;
-                numberOfIncorrectCodes++;
-            }
-            break;
-
-        case '5':
-            uartUsb.write( "Please enter the new four digits numeric code ", 46 );
-            uartUsb.write( "to deactivate the alarm: ", 25 );
-
-            for ( keyBeingCompared = 0;
-                  keyBeingCompared < NUMBER_OF_KEYS;
-                  keyBeingCompared++) {
-                uartUsb.read( &receivedChar, 1 );
-                uartUsb.write( "*", 1 );
-            }
-
-            uartUsb.write( "\r\nNew code generated\r\n\r\n", 24 );
-            break;
 
         case 'c':
         case 'C':
@@ -342,92 +343,12 @@ void uartTask()
             uartUsb.write( str, stringLength );
             break;
             
-        case 's':
-        case 'S':
-            struct tm rtcTime;
-            int strIndex;
-                    
-            uartUsb.write( "\r\nType four digits for the current year (YYYY): ", 48 );
-            for( strIndex=0; strIndex<4; strIndex++ ) {
-                uartUsb.read( &str[strIndex] , 1 );
-                uartUsb.write( &str[strIndex] ,1 );
-            }
-            str[4] = '\0';
-            rtcTime.tm_year = atoi(str) - 1900;
-            uartUsb.write( "\r\n", 2 );
-
-            uartUsb.write( "Type two digits for the current month (01-12): ", 47 );
-            for( strIndex=0; strIndex<2; strIndex++ ) {
-                uartUsb.read( &str[strIndex] , 1 );
-                uartUsb.write( &str[strIndex] ,1 );
-            }
-            str[2] = '\0';
-            rtcTime.tm_mon  = atoi(str) - 1;
-            uartUsb.write( "\r\n", 2 );
-
-            uartUsb.write( "Type two digits for the current day (01-31): ", 45 );
-            for( strIndex=0; strIndex<2; strIndex++ ) {
-                uartUsb.read( &str[strIndex] , 1 );
-                uartUsb.write( &str[strIndex] ,1 );
-            }
-            str[2] = '\0';
-            rtcTime.tm_mday = atoi(str);
-            uartUsb.write( "\r\n", 2 );
-
-            uartUsb.write( "Type two digits for the current hour (00-23): ", 46 );
-            for( strIndex=0; strIndex<2; strIndex++ ) {
-                uartUsb.read( &str[strIndex] , 1 );
-                uartUsb.write( &str[strIndex] ,1 );
-            }
-            str[2] = '\0';
-            rtcTime.tm_hour = atoi(str);
-            uartUsb.write( "\r\n", 2 );
-
-            uartUsb.write( "Type two digits for the current minutes (00-59): ", 49 );
-            for( strIndex=0; strIndex<2; strIndex++ ) {
-                uartUsb.read( &str[strIndex] , 1 );
-                uartUsb.write( &str[strIndex] ,1 );
-            }
-            str[2] = '\0';
-            rtcTime.tm_min  = atoi(str);
-            uartUsb.write( "\r\n", 2 );
-
-            uartUsb.write( "Type two digits for the current seconds (00-59): ", 49 );
-            for( strIndex=0; strIndex<2; strIndex++ ) {
-                uartUsb.read( &str[strIndex] , 1 );
-                uartUsb.write( &str[strIndex] ,1 );
-            }
-            str[2] = '\0';
-            rtcTime.tm_sec  = atoi(str);
-            uartUsb.write( "\r\n", 2 );
-
-            rtcTime.tm_isdst = -1;
-            set_time( mktime( &rtcTime ) );
-            uartUsb.write( "Date and time has been set\r\n", 28 );
-
+        case 'g':
+        case 'G':
+            sprintf ( str, "Gas level: %.2f \xB0 Ppm\r\n", mq2.read()*1000.0 );
+            stringLength = strlen(str);
+            uartUsb.write( str, stringLength );
             break;
-                        
-            case 't':
-            case 'T':
-                time_t epochSeconds;
-                epochSeconds = time(NULL);
-                sprintf ( str, "Date and Time = %s", ctime(&epochSeconds));
-                uartUsb.write( str , strlen(str) );
-                uartUsb.write( "\r\n", 2 );
-                break;
-
-            case 'e':
-            case 'E':
-                for (int i = 0; i < eventsIndex; i++) {
-                    sprintf ( str, "Event = %s\r\n", 
-                        arrayOfStoredEvents[i].typeOfEvent);
-                    uartUsb.write( str , strlen(str) );
-                    sprintf ( str, "Date and Time = %s\r\n",
-                        ctime(&arrayOfStoredEvents[i].seconds));
-                    uartUsb.write( str , strlen(str) );
-                    uartUsb.write( "\r\n", 2 );
-                }
-                break;
 
         default:
             availableCommands();
@@ -437,19 +358,46 @@ void uartTask()
     }
 }
 
+void logEvent(const char* eventName, float temp, float gas)
+{
+    strcpy(arrayOfStoredEvents[eventsIndex].typeOfEvent, eventName);
+    arrayOfStoredEvents[eventsIndex].tempValue = temp;
+    arrayOfStoredEvents[eventsIndex].gasValue = gas;
+
+    eventsIndex++;
+    if (eventsIndex >= EVENT_MAX_STORAGE) {
+        eventsIndex = 0; // only 5 most recent
+    }
+}
+
+// prints 5 most recent events
+void printEventLog()
+{
+    uartUsb.write("\r\n--- EVENT LOG (Last 5) ---\r\n", 30);
+    char str[100];
+    for (int i = 0; i < EVENT_MAX_STORAGE; i++) {
+
+        if (strlen(arrayOfStoredEvents[i].typeOfEvent) > 0) {
+            sprintf(str, "Event: %s | Temp: %.1f C | Gas: %.0f ppm\r\n", 
+                arrayOfStoredEvents[i].typeOfEvent, 
+                arrayOfStoredEvents[i].tempValue, 
+                arrayOfStoredEvents[i].gasValue);
+            uartUsb.write(str, strlen(str));
+        }
+    }
+    uartUsb.write("--- END OF EVENT LOG ---\r\n", 28);
+}
+
 void availableCommands()
 {
     uartUsb.write( "Available commands:\r\n", 21 );
     uartUsb.write( "Press '1' to get the alarm state\r\n", 34 );
     uartUsb.write( "Press '2' to get the gas detector state\r\n", 41 );
     uartUsb.write( "Press '3' to get the over temperature detector state\r\n", 54 );
-    uartUsb.write( "Press '4' to enter the code sequence\r\n", 38 );
-    uartUsb.write( "Press '5' to enter a new code\r\n", 31 );
     uartUsb.write( "Press 'f' or 'F' to get lm35 reading in Fahrenheit\r\n", 52 );
     uartUsb.write( "Press 'c' or 'C' to get lm35 reading in Celsius\r\n", 49 );
-    uartUsb.write( "Press 's' or 'S' to set the date and time\r\n", 43 );
-    uartUsb.write( "Press 't' or 'T' to get the date and time\r\n", 43 );
-    uartUsb.write( "Press 'e' or 'E' to get the stored events\r\n\r\n", 45 );
+    uartUsb.write( "Press 'g' or 'G' to get gas reading in Ppm\r\n", 44 );
+
 }
 
 bool areEqual()
@@ -465,51 +413,6 @@ bool areEqual()
     return true;
 }
 
-void eventLogUpdate()
-{
-    systemElementStateUpdate( alarmLastState, alarmState, "ALARM" );
-    alarmLastState = alarmState;
-
-    systemElementStateUpdate( gasLastState, !mq2, "GAS_DET" );
-    gasLastState = !mq2;
-
-    systemElementStateUpdate( tempLastState, overTempDetector, "OVER_TEMP" );
-    tempLastState = overTempDetector;
-
-    systemElementStateUpdate( ICLastState, incorrectCodeLed, "LED_IC" );
-    ICLastState = incorrectCodeLed;
-
-    systemElementStateUpdate( SBLastState, systemBlockedLed, "LED_SB" );
-    SBLastState = systemBlockedLed;
-}
-
-void systemElementStateUpdate( bool lastState,
-                               bool currentState,
-                               const char* elementName )
-{
-    char eventAndStateStr[EVENT_NAME_MAX_LENGTH] = "";
-
-    if ( lastState != currentState ) {
-
-        strcat( eventAndStateStr, elementName );
-        if ( currentState ) {
-            strcat( eventAndStateStr, "_ON" );
-        } else {
-            strcat( eventAndStateStr, "_OFF" );
-        }
-
-        arrayOfStoredEvents[eventsIndex].seconds = time(NULL);
-        strcpy( arrayOfStoredEvents[eventsIndex].typeOfEvent,eventAndStateStr );
-        if ( eventsIndex < EVENT_MAX_STORAGE - 1 ) {
-            eventsIndex++;
-        } else {
-            eventsIndex = 0;
-        }
-
-        uartUsb.write( eventAndStateStr , strlen(eventAndStateStr) );
-        uartUsb.write( "\r\n", 2 );
-    }
-}
 
 float analogReadingScaledWithTheLM35Formula( float analogReading )
 {
